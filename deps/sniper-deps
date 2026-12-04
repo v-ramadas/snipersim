@@ -224,7 +224,19 @@ def fetch_tarball(name, dep, offline):
             # links out of the destination, device files and setuid bits --
             # none of which a dependency archive has.  Older Pythons without
             # it rely on the check above.
-            if hasattr(tarfile, 'data_filter'):
+            # Links must stay inside the destination (checked here, because
+            # the 'data' filter backported to Python < 3.11.5 misresolves
+            # relative symlinks, CPython gh-107845, and rejects valid ones).
+            root = os.path.realpath(unpacked)
+            for m in members:
+                if m.issym() or m.islnk():
+                    base = os.path.dirname(m.name) if m.issym() else ''
+                    dest = os.path.normpath(os.path.join(root, base, m.linkname))
+                    if os.path.isabs(m.linkname) or not (dest + '/').startswith(root + '/'):
+                        raise SystemExit('error: %s link %r -> %r escapes' % (name, m.name, m.linkname))
+            if hasattr(tarfile, 'data_filter') and sys.version_info < (3, 11, 5):
+                tf.extractall(unpacked, members=members, filter='tar')
+            elif hasattr(tarfile, 'data_filter'):
                 tf.extractall(unpacked, members=members, filter='data')
             else:
                 tf.extractall(unpacked, members=members)
