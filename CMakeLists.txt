@@ -225,6 +225,17 @@ endif()
 
 add_library(carbon STATIC ${CARBON_SOURCES})
 target_link_libraries(carbon PUBLIC sniper_common sift decoder)
+
+# caching_protocol/type = cachesim (common/core/memory_subsystem/cachesim): CacheSim's embedding library.
+# Only its API header is included (by full path: CacheSim's inc/ has core.h, cache headers... that would shadow
+# Sniper's). Build it first: make -C $CACHESIM_DIR embed BIN_DIR=$CACHESIM_BIN_DIR
+set(CACHESIM_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../CacheSim" CACHE PATH "CacheSim checkout")
+set(CACHESIM_BIN_DIR "${CACHESIM_DIR}/bin" CACHE PATH "Directory holding libcachesim_embed.so")
+target_compile_definitions(carbon PRIVATE
+  "CACHESIM_EMBED_HEADER=\"${CACHESIM_DIR}/inc/cachesim_embed.h\""
+  "CACHESIM_DIR=\"${CACHESIM_DIR}\"")
+target_link_libraries(carbon PUBLIC "${CACHESIM_BIN_DIR}/libcachesim_embed.so")
+set(CMAKE_BUILD_RPATH "${CACHESIM_BIN_DIR}")
 set_target_properties(carbon PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 # The simulator binary.

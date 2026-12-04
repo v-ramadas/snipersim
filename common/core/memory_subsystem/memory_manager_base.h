@@ -23,6 +23,7 @@ public:
    {
       PARAMETRIC_DRAM_DIRECTORY_MSI,
       FAST_NEHALEM,
+      CACHESIM,
       NUM_CACHING_PROTOCOL_TYPES
    };
 
