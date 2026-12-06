@@ -9,6 +9,7 @@
 #include "stats.h"
 
 #include <cstdlib>
+#include "itostr.h"
 
 // CacheSim's embedding API (plain types only; CacheSim's other headers clash with Sniper's Core / Cache).
 #include CACHESIM_EMBED_HEADER
@@ -39,7 +40,51 @@ MemoryManager::MemoryManager(Core* core, Network* network, ShmemPerfModel* shmem
    : MemoryManagerFast(core, network, shmem_perf_model)
    , m_enabled(false)
    , m_dram_reads(0), m_dram_writes(0), m_dram_latency(SubsecondTime::Zero()), m_loads(0), m_stores(0), m_load_misses(0), m_store_misses(0)
+   , m_mshr_enabled(Sim()->getCfg()->getBoolDefault("caching_protocol/cachesim/mshr", true))
+   , m_mshr_sniper(Sim()->getCfg()->hasKey("caching_protocol/cachesim/mshr_model")
+                   && Sim()->getCfg()->getString("caching_protocol/cachesim/mshr_model") == "sniper")
+   , m_mshr_count(Sim()->getCfg()->getIntArray("perf_model/l1_dcache/outstanding_misses", core->getId()))
+   , m_mshr([&]{
+        MshrModel::Options o;
+        o.n = m_mshr_enabled && !m_mshr_sniper ? m_mshr_count : 0;
+        o.inflight_hits = Sim()->getCfg()->getBoolDefault("caching_protocol/cachesim/mshr_inflight_hits", true);
+        o.wait_before_start = Sim()->getCfg()->getBoolDefault("caching_protocol/cachesim/mshr_wait_before_start", true);
+        o.history = Sim()->getCfg()->getIntArray("perf_model/core/rob_timer/outstanding_loads", core->getId())
+                  + Sim()->getCfg()->getIntArray("perf_model/core/rob_timer/outstanding_stores", core->getId());
+        return o; }())
+   , m_l1_mshr("L1-D-mshr", core->getId(), m_mshr_enabled && m_mshr_sniper ? m_mshr_count : 0)
+   , m_mshr_latency(SubsecondTime::Zero()), m_inflight_latency(SubsecondTime::Zero())
+   , m_load_overlapping(0), m_store_overlapping(0)
+   , m_mshr_log(NULL), m_mshr_log_left(0)
 {
+   if (m_mshr_enabled && m_mshr_count == 0)
+      LOG_PRINT_ERROR("cachesim: perf_model/l1_dcache/outstanding_misses must be > 0 with caching_protocol/cachesim/mshr");
+   if (m_mshr.enabled())
+   {
+      if (m_mshr_count >= m_mshr.options().history)
+         LOG_PRINT_ERROR("cachesim: %u MSHRs need a longer miss history than %u (mshr_model.h)", m_mshr_count, m_mshr.options().history);
+      MshrModel::Stats& st = m_mshr.stats();
+      registerStatsMetric("L1-D-mshr", core->getId(), "num-requests", &st.misses);
+      registerStatsMetric("L1-D-mshr", core->getId(), "num-waits", &st.waits);
+      registerStatsMetric("L1-D-mshr", core->getId(), "requests-out-of-order", &st.outoforder);
+      registerStatsMetric("L1-D-mshr", core->getId(), "overwrite-active", &st.overwrite_active);
+      registerStatsMetric("L1-D-mshr", core->getId(), "overfull", &st.overfull);
+      registerStatsMetric("L1-D-mshr", core->getId(), "hit-before-start", &st.hit_before_start);
+      registerStatsMetric("L1-D-mshr", core->getId(), "hit-during-wait", &st.hit_during_wait);
+      registerStatsMetric("L1-D-mshr", core->getId(), "double-miss", &st.double_miss);
+   }
+   if (const char* log = getenv("CACHESIM_MSHR_LOG"))
+   {
+      String path = String(log) + "." + itostr(core->getId());
+      m_mshr_log = fopen(path.c_str(), "wb");
+      LOG_ASSERT_ERROR(m_mshr_log, "cachesim: cannot open %s", path.c_str());
+      const char* max = getenv("CACHESIM_MSHR_LOG_MAX");
+      m_mshr_log_left = max ? strtoull(max, NULL, 10) : 20000000;
+   }
+   registerStatsMetric("L1-D", core->getId(), "mshr-latency", &m_mshr_latency);
+   registerStatsMetric("L1-D", core->getId(), "inflight-hit-latency", &m_inflight_latency);
+   registerStatsMetric("L1-D", core->getId(), "load-overlapping-misses", &m_load_overlapping);
+   registerStatsMetric("L1-D", core->getId(), "store-overlapping-misses", &m_store_overlapping);
    registerStatsMetric("dram", core->getId(), "reads", &m_dram_reads);
    registerStatsMetric("dram", core->getId(), "writes", &m_dram_writes);
    registerStatsMetric("dram", core->getId(), "total-access-latency", &m_dram_latency);
@@ -68,6 +113,7 @@ MemoryManager::MemoryManager(Core* core, Network* network, ShmemPerfModel* shmem
 
 MemoryManager::~MemoryManager()
 {
+   if (m_mshr_log) fclose(m_mshr_log);
    ScopedLock sl(g_lock);
    if (--g_live == 0 && g_initialised)
    {
@@ -89,17 +135,63 @@ SubsecondTime MemoryManager::access(bool icache, Core::mem_op_t mem_op_type, Int
       return SubsecondTime::Zero();
    bool is_write = mem_op_type != Core::READ;   // WRITE, or READ_EX (read for ownership)
    UInt64 instructions = core->getPerformanceModel()->getInstructionCount();
+   const UInt64 line = address & ~UInt64(63);   // the L1-D's 64B line, whatever block size the LLC uses
    // No lock here: cachesim_embed::access locks itself (per-core spin lock for L1D hits, global one otherwise).
+   auto cachesim = [&](uint64_t t_fs, int* sb) {
+      return cachesim_embed::access(core->getId(), address, eip, is_write, t_fs, instructions, sb); };
+   SubsecondTime latency, start = now;
    int served_by = 0;
-   UInt64 fs = cachesim_embed::access(core->getId(), address, eip, is_write, now.getFS(), instructions, &served_by);
+   bool inflight = false;
+   if (m_mshr_enabled && m_mshr_sniper)
+   {
+      // Sniper's ContentionModel: getStartTime treats an issue time older than the last miss's start as free.
+      start = m_l1_mshr.getStartTime(now);
+      UInt64 fs = cachesim(start.getFS(), &served_by);
+      latency = SubsecondTime::FS(fs);
+      if (served_by > 0)
+      {
+         latency += start - now;
+         m_mshr_latency += start - now;
+         m_l1_mshr.getCompletionTime(start, SubsecondTime::FS(fs), line);
+      }
+      else if (m_mshr.options().inflight_hits)
+      {
+         SubsecondTime done = m_l1_mshr.getTagCompletionTime(line);
+         if (done != SubsecondTime::MaxTime() && done > now + latency)
+         {
+            inflight = true;
+            m_inflight_latency += done - now - latency;
+            latency = done - now;
+         }
+      }
+   }
+   else
+   {
+      // mshr_model.h (pass-through when the limit is off).
+      MshrModel::Result r = m_mshr.access(now.getFS(), address, is_write, cachesim);
+      latency = SubsecondTime::FS(r.latency);
+      start = SubsecondTime::FS(r.start);
+      served_by = r.served_by;
+      inflight = r.inflight;
+      m_mshr_latency += SubsecondTime::FS(r.mshr_wait);
+      m_inflight_latency += SubsecondTime::FS(r.inflight_wait);
+   }
+   if (inflight) ++(is_write ? m_store_overlapping : m_load_overlapping);
+   if (m_mshr_log && m_mshr_log_left)
+   {
+      --m_mshr_log_left;
+      UInt64 rec[5] = { now.getFS(), start.getFS(), latency.getFS(), line,
+                        UInt64(is_write) | (UInt64(inflight) << 1) | (UInt64(served_by) << 8) };
+      fwrite(rec, sizeof(rec), 1, m_mshr_log);
+   }
    if (is_write) { ++m_stores; if (served_by > 0) ++m_store_misses; }
    else          { ++m_loads;  if (served_by > 0) ++m_load_misses; }
    if (served_by >= cachesim_embed::num_levels())
    {
       ++m_dram_reads;
-      m_dram_latency += SubsecondTime::FS(fs);
+      m_dram_latency += latency;
    }
-   return SubsecondTime::FS(fs);
+   return latency;
 }
 
 HitWhere::where_t MemoryManager::coreInitiateMemoryAccess(

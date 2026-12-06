@@ -9,9 +9,22 @@
 //
 // Config ([caching_protocol/cachesim]):
 //   args = "<cachesim_multi options>"   e.g. "--config /path/sniper_gainestown.yaml --replacement-policy srrip"
+//   mshr = true                  limit each core's L1-D misses in flight to perf_model/l1_dcache/outstanding_misses
+//                                (as the parametric cache controller does; false = only the core's load queue limits)
+//   mshr_inflight_hits = true    an L1-D hit to a line whose miss is still in flight waits for that miss
+//   mshr_model = interval        interval: MSHR occupancy is counted at each miss's own issue time, whatever order
+//                                misses arrive in (the ROB core issues out of time order); sniper: Sniper's
+//                                ContentionModel, which lets a miss older than the last one through for free
+//   mshr_wait_before_start = true   interval: a hit issued before its line's (MSHR-delayed) miss starts also waits
+// Debug: CACHESIM_MSHR_LOG=<prefix> writes <prefix>.<core>, 5 x uint64 per access: now fs, start fs, latency fs,
+// line, flags (bit 0 write, bit 1 in-flight hit, bits 8+ served_by); CACHESIM_MSHR_LOG_MAX records per core (20M).
 // Statistics: <output dir>/cachesim.out. Instruction fetches are perfect (latency 0).
 
 #include "memory_manager_fast.h"
+#include "contention_model.h"
+#include "mshr_model.h"
+
+#include <cstdio>
 
 namespace CacheSimMM
 {
@@ -45,6 +58,17 @@ namespace CacheSimMM
          UInt64 m_dram_reads, m_dram_writes;
          SubsecondTime m_dram_latency;   // dram.total-access-latency: full latency of the accesses DRAM served
          UInt64 m_loads, m_stores, m_load_misses, m_store_misses;   // L1-D
+         // L1-D MSHRs (mshr_model.h): one entry per 64B line miss in flight, held until the miss completes. Only
+         // this core's thread uses them (no lock).
+         bool m_mshr_enabled, m_mshr_sniper;
+         UInt32 m_mshr_count;
+         MshrModel m_mshr;                         // mshr_model = interval
+         ContentionModel m_l1_mshr;                // mshr_model = sniper
+         SubsecondTime m_mshr_latency;             // L1-D.mshr-latency: waiting for a free MSHR
+         SubsecondTime m_inflight_latency;         // L1-D.inflight-hit-latency: hits waiting for their line's miss
+         UInt64 m_load_overlapping, m_store_overlapping;   // L1-D.{load,store}-overlapping-misses
+         FILE* m_mshr_log;                         // $CACHESIM_MSHR_LOG.<core>: one record per access (tests)
+         UInt64 m_mshr_log_left;
    };
 }
 
