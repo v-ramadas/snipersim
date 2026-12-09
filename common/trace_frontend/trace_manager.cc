@@ -727,6 +727,9 @@ TraceManager::Monitor::~Monitor()
 
 void TraceManager::Monitor::run()
 {
+   // Every return counts this monitor out, so that stopMonitor() knows when the simulator can go
+   struct Live { std::atomic<int> &n; ~Live() { n.fetch_sub(1, std::memory_order_release); } } live{m_manager->m_monitors_live};
+
    // Set thread name for Sniper-in-Sniper simulations
    String threadName("trace-monitor");
    SimSetThreadName(threadName.c_str());
@@ -736,6 +739,11 @@ void TraceManager::Monitor::run()
    {
      if (m_manager->m_num_threads_started > 0)
        break;
+     {
+       std::lock_guard<std::mutex> wl(m_manager->m_watch_lock);
+       if (m_manager->m_watch_closed)
+         return;
+     }
 
      if (n == 10)
      {
@@ -772,8 +780,7 @@ void TraceManager::Monitor::run()
    {
      sleep(1);
      bool all_finished;
-     UInt64 sig = Sim()->getClockSkewMinimizationServer()
-                  ? Sim()->getClockSkewMinimizationServer()->getGlobalTime().getFS() : 0;
+     UInt64 sig;
      {
        /* Scanned under the lock, not from a copy: TraceManager::cleanup()
           deletes the threads at the end of the run, emptying this list under
@@ -781,6 +788,12 @@ void TraceManager::Monitor::run()
           read) kept the monitor going past it -- a SIGSEGV here on the way
           out, one run of dunnington16 -n 4 in the configs suite. */
        std::lock_guard<std::mutex> wl(m_manager->m_watch_lock);
+       /* Checked before anything of the simulator is touched: once closed (stopMonitor(), before
+          Simulator::release() deletes it), Sim() may be gone. */
+       if (m_manager->m_watch_closed)
+         return;
+       sig = Sim()->getClockSkewMinimizationServer()
+             ? Sim()->getClockSkewMinimizationServer()->getGlobalTime().getFS() : 0;
        const std::vector<TraceThread *> &threads = m_manager->m_watch_threads;
        all_finished = !threads.empty();
        for (TraceThread *t : threads)
@@ -873,8 +886,22 @@ void TraceManager::reportHang(unsigned seconds)
    dumpAllStacks();
 }
 
+void TraceManager::stopMonitor()
+{
+   {
+      std::lock_guard<std::mutex> wl(m_watch_lock);
+      m_watch_closed = true;
+   }
+   // The monitor sleeps 1 s between looks; it sees the flag at its next one
+   for (int i = 0; i < 500 && m_monitors_live.load(std::memory_order_acquire) > 0; i++)
+      usleep(10000);
+   if (m_monitors_live.load(std::memory_order_acquire) > 0)
+      fprintf(stderr, "[SNIPER] WARNING: trace monitor still running at exit\n");
+}
+
 void TraceManager::Monitor::spawn()
 {
+   m_manager->m_monitors_live.fetch_add(1, std::memory_order_acq_rel);
    m_thread = _Thread::create(this);
    m_thread->run();
 }

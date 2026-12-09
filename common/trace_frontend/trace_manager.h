@@ -181,7 +181,8 @@ class TraceManager
          by whatever has hung. */
       std::vector<TraceThread *> m_watch_threads;
       std::mutex m_watch_lock;
-      bool m_watch_closed = false;   // cleanup() ran: the monitor stops
+      bool m_watch_closed = false;   // cleanup() or stopMonitor() ran: the monitor stops
+      std::atomic<int> m_monitors_live{0};   // monitor threads still in Monitor::run()
       volatile bool m_app_crashed = false;
       void reportHang(unsigned seconds);
       UInt32 m_num_threads_started;
@@ -234,6 +235,9 @@ class TraceManager
       TraceManager();
       ~TraceManager();
       void init();
+      /* Stops the monitor thread and waits for it to leave Monitor::run(). Simulator::release() calls it before
+         deleting the simulator, which the monitor reads every second (a segfault at exit, Access Address 0x120). */
+      void stopMonitor();
       void start();
       void stop();
       void mark_done();

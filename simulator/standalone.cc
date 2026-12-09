@@ -2,6 +2,7 @@
 #include <cstdlib>
 #include <sys/prctl.h>
 #include <cstdio>
+#include <unistd.h>
 #include "handle_args.h"
 #include "config.hpp"
 #include "trace_manager.h"
@@ -72,6 +73,10 @@ int main(int argc, char* argv[])
    const int status = Sim()->getTraceManager()->appCrashed() ? 1 : 0;
 
    Simulator::release();
+   /* Test hook: SNIPER_DEBUG_EXIT_DELAY=N waits N seconds here, as a slow teardown would. A thread that still uses
+      the simulator after release() then shows itself on a short run (the trace monitor did: segfault at exit). */
+   if (const char *d = getenv("SNIPER_DEBUG_EXIT_DELAY"))
+      sleep(atoi(d));
    delete cfg;
 
    return status;

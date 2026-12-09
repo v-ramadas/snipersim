@@ -161,6 +161,9 @@ dl::Decoder * Simulator::getDecoder()
 
 void Simulator::release()
 {
+   // The trace monitor reads the simulator every second; stop it before the simulator goes
+   if (m_singleton->m_trace_manager)
+      m_singleton->m_trace_manager->stopMonitor();
    m_singleton->m_running = false;
    // Fxsupport::fini();
    delete m_singleton;
